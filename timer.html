@@ -1,0 +1,341 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Task Timer</title>
+
+<style>
+    body{
+        margin:0;
+        font-family: Inter, sans-serif;
+        background: linear-gradient(180deg, #5A00E0, #CC00FF);
+        color:white;
+        display:flex;
+        justify-content:center;
+        align-items:center;
+        height:100vh;
+        text-align:center;
+    }
+
+    .box{
+        background: rgba(255,255,255,0.2);
+        padding: 35px;
+        border-radius: 20px;
+        backdrop-filter: blur(10px);
+        width: 320px;
+    }
+
+    .time{
+        font-size: 45px;
+        margin-top: 10px;
+        font-weight: bold;
+    }
+
+    .buttons{
+        margin-top: 25px;
+        display: flex;
+        justify-content: space-between;
+    }
+
+    button{
+        background: white;
+        color: #5A00E0;
+        border: none;
+        padding: 10px 15px;
+        font-size: 15px;
+        border-radius: 10px;
+        font-weight: bold;
+        cursor: pointer;
+        width: 48%;
+    }
+
+    button:hover{
+        opacity: 0.8;
+    }
+</style>
+</head>
+
+<body>
+
+<div class="box">
+    <h2>⏳ Task Timer</h2>
+    <p>Time Left:</p>
+    <div id="countdown" class="time">00:00:00</div>
+
+    <div class="buttons">
+        <button onclick="goHome()">Home</button>
+        <button onclick="goChart()">Chart</button>
+    </div>
+</div>
+
+<script>
+/*
+  Auto-select current task and countdown to its end.
+  - Tries multiple localStorage keys and time-field names (robust to your storage shape).
+  - Uses absolute Date math (so pauses/inactive tabs don't cause wrong finish time).
+  - Attempts to autoplay audio but falls back to requesting a user click if blocked.
+  - Assumes times are HH:MM (24h or 12h with AM/PM) or variants. Normalizes by padding.
+*/
+
+/* CONFIG */
+const AUDIO_PATH = 'bird.mp3'; // adjust if your audio path is different
+const STORAGE_KEYS_TO_TRY = ['tasks', 'planovaTasks', 'planova_tasks', 'myTasks', 'PlanovaTasks'];
+
+/* HTML hooks (create or adapt these elements in timer.html if needed) */
+const containerId = 'timer-container'; // id of an element where timer UI will appear
+// If your timer.html already has elements, change these IDs or ensure they exist in the page.
+(function ensureUI() {
+  if (!document.getElementById(containerId)) {
+    const c = document.createElement('div');
+    c.id = containerId;
+    c.style.cssText = 'font-family: Inter, sans-serif; color: white; padding: 18px; max-width:520px; margin:40px auto; text-align:center;';
+    c.innerHTML = `
+      <h2 id="timer-task-name">No task selected</h2>
+      <div style="font-size:48px; font-weight:700;" id="timer-remaining">--:--:--</div>
+      <div style="margin-top:12px;">
+        <button id="timer-manual-start" style="padding:8px 16px;border-radius:8px;border:none;cursor:pointer">Start Timer Manually</button>
+        <button id="timer-enable-sound" style="padding:8px 12px;border-radius:8px;border:none;margin-left:8px;cursor:pointer">Enable Sound</button>
+      </div>
+      <div id="timer-msg" style="opacity:.9; margin-top:10px; font-size:14px"></div>
+    `;
+    document.body.appendChild(c);
+  }
+})();
+
+/* helpers */
+function tryParseJSON(s){
+  try { return JSON.parse(s); } catch(e){ return null; }
+}
+function pad2(n){ return String(n).padStart(2,'0'); }
+
+// Accept times like "9:5", "09:05", "09:05 AM" (AM/PM handled)
+function parseTimeStringToDate(timeString, referenceDate = new Date()){
+  if (!timeString && timeString !== 0) return null;
+  timeString = String(timeString).trim();
+  // Extract AM/PM
+  const ampmMatch = timeString.match(/\b(AM|PM|am|pm)\b/);
+  let ampm = ampmMatch ? ampmMatch[0].toLowerCase() : null;
+  // Remove non-digit except colon and AM/PM
+  timeString = timeString.replace(/[^\d:]/g, '');
+  const parts = timeString.split(':').map(p => p === '' ? 0 : parseInt(p,10));
+  if (parts.length === 0) return null;
+  let hour = parts[0] || 0;
+  let minute = parts.length >=2 ? parts[1] || 0 : 0;
+  if (ampm) {
+    if (ampm === 'pm' && hour < 12) hour += 12;
+    if (ampm === 'am' && hour === 12) hour = 0;
+  }
+  const d = new Date(referenceDate);
+  d.setHours(hour, minute, 0, 0);
+  return d;
+}
+
+// Try to find time-like fields on an object
+function findTimeFields(obj) {
+  const keys = Object.keys(obj || {});
+  const startCandidates = ['start','startTime','from','stime','time','start_time','begin'];
+  const endCandidates = ['end','endTime','to','etime','end_time','finish'];
+  const findKey = (candidates) => candidates.find(c => keys.includes(c));
+  return {
+    startKey: findKey(startCandidates),
+    endKey: findKey(endCandidates)
+  };
+}
+
+function getTasksFromLocalStorage() {
+  for (const key of STORAGE_KEYS_TO_TRY) {
+    const raw = localStorage.getItem(key);
+    if (!raw) continue;
+    const parsed = tryParseJSON(raw);
+    if (!parsed) continue;
+    if (Array.isArray(parsed)) return parsed;
+    // if it's an object with tasks property
+    if (parsed.tasks && Array.isArray(parsed.tasks)) return parsed.tasks;
+  }
+  // fallback: search all localStorage entries for an array-like value with time-like strings
+  for (let i=0;i<localStorage.length;i++){
+    const k = localStorage.key(i);
+    const raw = localStorage.getItem(k);
+    const parsed = tryParseJSON(raw);
+    if (!parsed) continue;
+    if (Array.isArray(parsed)) {
+      // simple heuristic: does any item have a time-like string?
+      if (parsed.some(it => {
+        if (typeof it !== 'object') return false;
+        const {startKey,endKey} = findTimeFields(it);
+        return Boolean(startKey && endKey);
+      })) return parsed;
+    }
+  }
+  return [];
+}
+
+/* Find the currently active task (currentTime >= start && < end) */
+function findCurrentTask(tasks, now = new Date()){
+  if (!Array.isArray(tasks)) return null;
+  // Normalize and attempt to find matching fields
+  for (const t of tasks) {
+    if (typeof t !== 'object') continue;
+    const {startKey, endKey} = findTimeFields(t);
+    if (!startKey || !endKey) continue;
+    const startDate = parseTimeStringToDate(t[startKey], now);
+    const endDate = parseTimeStringToDate(t[endKey], now);
+    if (!startDate || !endDate) continue;
+    // if end is earlier than start, assume it crosses midnight -> add 1 day to end
+    if (endDate <= startDate) {
+      endDate.setDate(endDate.getDate() + 1);
+    }
+    if (now >= startDate && now < endDate) {
+      // return normalized object
+      return {
+        orig: t,
+        startDate,
+        endDate,
+        startKey,
+        endKey
+      };
+    }
+  }
+  return null;
+}
+
+/* Timer display + scheduling logic */
+let countdownInterval = null;
+let finishTimeout = null;
+const nameEl = document.getElementById('timer-task-name');
+const remainingEl = document.getElementById('timer-remaining');
+const msgEl = document.getElementById('timer-msg');
+const manualStartBtn = document.getElementById('timer-manual-start');
+const enableSoundBtn = document.getElementById('timer-enable-sound');
+
+const audio = new Audio(AUDIO_PATH);
+audio.preload = 'auto';
+
+let soundEnabled = false;
+enableSoundBtn.addEventListener('click', () => {
+  // attempt to play a tiny silent sound to unlock audio on mobile
+  audio.play().then(()=> {
+    audio.pause();
+    audio.currentTime = 0;
+    soundEnabled = true;
+    msgEl.textContent = 'Sound enabled. Alarms will play.';
+  }).catch(()=> {
+    soundEnabled = false;
+    msgEl.textContent = 'Browser blocked autoplay. Try pressing "Start Timer Manually" first.';
+  });
+});
+
+function formatRemaining(ms){
+  if (ms <= 0) return '00:00:00';
+  const totalSeconds = Math.floor(ms/1000);
+  const h = Math.floor(totalSeconds / 3600);
+  const m = Math.floor((totalSeconds % 3600) / 60);
+  const s = totalSeconds % 60;
+  return `${pad2(h)}:${pad2(m)}:${pad2(s)}`;
+}
+
+function scheduleCountdownTo(endDate, taskName) {
+  // clear old timers
+  if (countdownInterval) { clearInterval(countdownInterval); countdownInterval = null; }
+  if (finishTimeout) { clearTimeout(finishTimeout); finishTimeout = null; }
+
+  function updateNow() {
+    const now = new Date();
+    const remaining = endDate - now;
+    remainingEl.textContent = formatRemaining(remaining);
+    if (remaining <= 0) {
+      remainingEl.textContent = '00:00:00';
+      onTimerFinish(taskName);
+    }
+  }
+
+  // update display every 500ms
+  updateNow();
+  countdownInterval = setInterval(updateNow, 500);
+
+  // schedule a precise timeout for the finish (compute ms and setTimeout)
+  const msTillFinish = Math.max(0, endDate - new Date());
+  finishTimeout = setTimeout(() => {
+    // ensure update immediately
+    updateNow();
+    onTimerFinish(taskName);
+  }, msTillFinish + 50); // small buffer
+}
+
+function onTimerFinish(taskName) {
+  // Show finished message
+  msgEl.textContent = `Task "${taskName}" finished!`;
+  // Show popup if you already have custom popup code (non-invasive here)
+  // Try to play audio (only works if soundEnabled or user interacted)
+  if (soundEnabled) {
+    audio.currentTime = 0;
+    audio.play().catch(()=> {
+      // ignore
+    });
+  } else {
+    // Try to play anyway (some browsers allow if user has interacted)
+    audio.currentTime = 0;
+    audio.play().catch(()=> {
+      msgEl.textContent += ' (Click "Enable Sound" to allow alarm audio.)';
+    });
+  }
+}
+
+/* Main auto-start logic */
+function autoSelectAndStart() {
+  const tasks = getTasksFromLocalStorage();
+  if (!tasks || tasks.length === 0) {
+    nameEl.textContent = 'No tasks found in storage';
+    remainingEl.textContent = '--:--:--';
+    msgEl.textContent = 'Create tasks in the main app first.';
+    return;
+  }
+  const now = new Date();
+  const current = findCurrentTask(tasks, now);
+  if (!current) {
+    nameEl.textContent = 'No current task';
+    remainingEl.textContent = '--:--:--';
+    msgEl.textContent = 'No task is scheduled for the current time.';
+    return;
+  }
+  // show selected task
+  const tname = current.orig.name || current.orig.title || current.orig.task || 'Task';
+  nameEl.textContent = `Running: ${tname}`;
+  msgEl.textContent = `Ends at ${pad2(current.endDate.getHours())}:${pad2(current.endDate.getMinutes())}`;
+  // start countdown to endDate
+  scheduleCountdownTo(current.endDate, tname);
+  // attempt to play a short sound to unlock audio if user already clicked something on page
+  if (soundEnabled === false) {
+    // do nothing - we only enable audio when user clicks enableSoundBtn
+  }
+}
+
+manualStartBtn.addEventListener('click', () => {
+  // manual trigger: re-run auto-select & start
+  autoSelectAndStart();
+  msgEl.textContent = 'Manual start requested.';
+});
+
+/* Improve resilience to tab inactivity:
+   When the page becomes visible again, recalc remaining time from absolute end */
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') {
+    // simply re-run selection: this recalculates times accurately
+    if (countdownInterval) {
+      // nothing - keep running but refresh immediately
+    }
+    // however, calling autoSelectAndStart will re-schedule timers based on now
+    autoSelectAndStart();
+  }
+});
+
+/* Run on load */
+window.addEventListener('load', () => {
+  // small delay to allow other scripts to set up storage if saving is immediate
+  setTimeout(autoSelectAndStart, 200);
+});
+</script>
+
+</body>
+</html>
